@@ -5,6 +5,8 @@ Built for OpenRouter's free tier, which is strict and quirky:
   immediately instead of burning retries;
 * a client-side limiter spaces requests (LLM_MIN_INTERVAL) so bursts don't trip per-minute limits;
 * fallback models (LLM_FALLBACK_MODELS) are tried when a model is rate limited, overloaded or gone;
+  a model retired upstream (HTTP 410) is skipped from then on, and when every configured model is retired
+  the best available replacement is picked from the catalogue (AUTO_REPLACE_RETIRED_MODELS);
 * most free models are reasoning models: reasoning is excluded from replies, stray <think> blocks are
   stripped, and a reply that spent its whole budget on reasoning is retried with a larger budget;
 * JSON mode is only requested from models that advertise it, and is switched off if rejected;
@@ -19,8 +21,9 @@ from typing import Protocol
 
 import httpx
 
+from src.llm.replacements import is_retired
 from src.config import (
-    is_allowed_model, LLM_API_KEY, LLM_FALLBACK_MODELS, LLM_FAST_MODEL, LLM_JSON_MODE, LLM_MAX_OUTPUT_TOKENS,
+    is_allowed_model, AUTO_REPLACE_RETIRED_MODELS, LLM_API_KEY, LLM_FALLBACK_MODELS, LLM_FAST_MODEL, LLM_JSON_MODE, LLM_MAX_OUTPUT_TOKENS,
     LLM_MAX_RETRIES, LLM_MIN_INTERVAL, LLM_MODEL, LLM_PROVIDER, LLM_REASONING, LLM_TEMPERATURE,
     LLM_TIMEOUT, LLM_URL, OPENROUTER_APP_NAME, OPENROUTER_APP_URL,
 )
@@ -350,11 +353,44 @@ def _looks_like_no_system_role(message: str) -> bool:
         or "developer instruction" in m
 
 
+# Models retired upstream (HTTP 410 …) seen by this process, and the replacements picked for them.
+_retired: set[str] = set()
+_replacements: dict[str, str] = {}
+_retired_lock = threading.Lock()
+
+
+def _mark_retired(model: str, err: LLMHTTPError) -> None:
+    with _retired_lock:
+        if model not in _retired:
+            _retired.add(model)
+            logger.warning("Model %s is retired (%s); it is skipped from now on. Update .env when convenient.",
+                           model, err.message[:200])
+
+
+def _replacement_for(model: str, exclude: set[str]) -> str | None:
+    """The best available replacement for a retired model (cached per process)."""
+    from src.llm.replacements import chat_candidates
+    with _retired_lock:
+        cached = _replacements.get(model)
+        if cached and cached not in _retired:
+            return cached
+    for candidate in chat_candidates(model, LLM_URL, exclude | _retired):
+        if not candidate.endswith(":free"):
+            continue  # never switch to a paid model automatically
+        with _retired_lock:
+            _replacements[model] = candidate
+        logger.warning("Using %s in place of retired model %s (picked automatically)", candidate, model)
+        return candidate
+    return None
+
+
 def _model_gone(err: LLMHTTPError) -> bool:
     """The model can't serve this key right now (removed, restricted, no provider): try the next one."""
     m = err.message.lower()
     if _looks_like_unsupported_param(m):
         return False
+    if is_retired(err):
+        return True
     if err.status == 404 and ("model" in m or "no endpoints" in m):
         return True
     return err.status in (402, 403) and any(s in m for s in ("only available", "not available", "not allowed",
@@ -392,8 +428,23 @@ class OpenAICompatProvider:
         errors: list[str] = []
         last_error: LLMError | None = None
         transient = True  # every failure so far was temporary (network, 5xx, rate limits)
-        models = [self.model, *self.fallbacks]
-        for model in models:
+        configured = [self.model, *self.fallbacks]
+        models = [m for m in configured if m not in _retired]
+        tried_replacement = False
+        i = 0
+        while True:
+            if i >= len(models):
+                # Every usable configured model failed: if some were retired, try a replacement for them.
+                gone = [m for m in configured if m in _retired]
+                if tried_replacement or not gone or not AUTO_REPLACE_RETIRED_MODELS or LLM_PROVIDER != "openrouter":
+                    break
+                tried_replacement = True
+                extra = _replacement_for(gone[0], set(models))
+                if not extra or extra in models:
+                    break
+                models.append(extra)
+            model = models[i]
+            i += 1
             try:
                 text = self._complete_one(model, system, prompt, budget, json_mode)
                 self.last_model = model
@@ -404,12 +455,14 @@ class OpenAICompatProvider:
                 if _is_account_limit(str(e)):
                     raise  # every model shares the key's per-minute limit
                 errors.append(f"{model}: rate limited")
-                if model != models[-1]:
+                if i < len(models):
                     logger.warning("Model %s is rate limited; trying the next fallback model", model)
                 last_error = e
             except LLMHTTPError as e:
                 if not (_model_gone(e) or e.status >= 500):
                     raise
+                if is_retired(e):
+                    _mark_retired(model, e)
                 transient = transient and e.status >= 500
                 errors.append(f"{model}: {e}")
                 last_error = e

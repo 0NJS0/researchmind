@@ -54,16 +54,23 @@ def load_papers(folder: str, topic: str | None = None) -> list[Document]:
             if not paper_entry.is_dir():
                 logger.warning("Skipping '%s': papers must be in a subdirectory under '%s'", paper_entry, topic_name)
                 continue
-            pdfs = sorted(f for f in paper_entry.iterdir() if f.is_file() and f.suffix.lower() == ".pdf")
-            for pdf in pdfs:
-                try:
-                    documents.extend(load_pdf(pdf, paper_entry.name, topic_name))
-                except Exception as e:
-                    logger.warning("Failed to load %s: %s", pdf, e)
-            if not pdfs and (paper_entry / TEXT_FILE).is_file():
-                try:
-                    documents.extend(load_text(paper_entry, paper_entry.name, topic_name))
-                except OSError as e:
-                    logger.warning("Failed to load %s: %s", paper_entry / TEXT_FILE, e)
+            documents.extend(load_paper(paper_entry, topic_name))
 
+    return documents
+
+
+def load_paper(paper_dir: Path, topic: str) -> list[Document]:
+    """The pages of one paper folder: its PDFs, or its saved text when it has no PDF."""
+    documents: list[Document] = []
+    pdfs = sorted(f for f in paper_dir.iterdir() if f.is_file() and f.suffix.lower() == ".pdf")
+    for pdf in pdfs:
+        try:
+            documents.extend(load_pdf(pdf, paper_dir.name, topic))
+        except Exception as e:
+            logger.warning("Failed to load %s: %s", pdf, e)
+    if not pdfs and (paper_dir / TEXT_FILE).is_file():
+        try:
+            documents.extend(load_text(paper_dir, paper_dir.name, topic))
+        except OSError as e:
+            logger.warning("Failed to load %s: %s", paper_dir / TEXT_FILE, e)
     return documents

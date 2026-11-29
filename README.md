@@ -99,7 +99,7 @@ Copy `.env.example` to `.env` and fill it in. **Nothing secret is hardcoded, and
 |---|---|
 | `LLM_API_KEY` | OpenRouter API key |
 | `LLM_MODEL`, `LLM_FALLBACK_MODELS` | Main chat model and models to fall back on when it is rate limited (free models end in `:free`) |
-| `EMBEDDING_MODEL` | OpenRouter embedding model (default `nvidia/nemotron-3-embed-1b:free`) |
+| `EMBEDDING_MODEL` | OpenRouter embedding model (default `nvidia/nemotron-3.5-embed-1b:free`) |
 | `DATABASE_URL` | `postgresql://<user>:<password>@<host>:<port>/<db>`. The app creates the `vector` extension and its tables on startup. |
 | `SEARXNG_URL` | Your SearXNG instance. It must have `json` enabled under `search.formats`. |
 
@@ -108,6 +108,14 @@ Optional tuning variables are documented inline in `.env.example`.
 **PostgreSQL:** the pgvector extension must be installed on the server. If the app's database role is not allowed to create extensions, run `CREATE EXTENSION vector;` once as a superuser.
 
 **Changing `EMBEDDING_MODEL`** makes the stored vectors incompatible. Use *Library → ⋯ → Re-index entire library*, or run `uv run python -m src.ingest --reset`.
+
+**Retired models are replaced automatically** (`AUTO_REPLACE_RETIRED_MODELS`, on by default). When OpenRouter retires a model (HTTP 410):
+
+- **Chat:** the retired model is skipped from then on and the fallbacks take over. If every configured model is retired, the best available replacement is picked from the catalogue: same family, vendor and size first, then the newest version.
+- **Embeddings:** the replacement is tested, saved in the database (table `model_overrides`) and used until `EMBEDDING_MODEL` is changed by hand. The old vectors are cleared and the Library is re-indexed in the background, one paper at a time; the job shows in the Library's job list and resumes after a restart.
+- **Free models only:** an automatic pick is always a model whose id ends in `:free` and whose listed price is zero, whatever `LLM_FREE_ONLY` says. A paid model is only used when set explicitly in `.env`.
+
+Chunks that an embedding provider rejects with *content safety screening* (HTTP 422) are left out of the index (logged as a warning) instead of failing the whole paper.
 
 ### About the OpenRouter free tier
 
@@ -205,7 +213,7 @@ text ahead of new papers.
 ```bash
 uv run python -m evals.run                         # all checks, ~40-70 free LLM requests
 uv run python -m evals.run --only relevance        # quick check
-uv run python -m evals.run --model qwen/qwen3.8-27b:free   # compare another free model
+uv run python -m evals.run --model google/gemma-4-31b-it:free   # compare another free model
 ```
 
 It reports summary fact recall, summary statements with numbers that do not appear in the paper, whether Ask
@@ -234,8 +242,8 @@ src/
   api/          server.py (app, health, SPA) · library.py (library/Q&A/report API)
   agents/       document pipeline agents + prompts.py (structured, grounded prompts)
   graph/        LangGraph pipelines for Ask (workflow.py) and Reports (report_graph.py)
-  ingest/       PDF loading, chunking, OpenRouter embeddings, pgvector store
-  llm/          llm.py (OpenRouter/OpenAI-compatible/Anthropic client) · structured.py (JSON output + cache)
+  ingest/       PDF loading, chunking, OpenRouter embeddings, pgvector store, reindex.py (rebuild after a model switch)
+  llm/          llm.py (OpenRouter/OpenAI-compatible/Anthropic client) · structured.py (JSON output + cache) · replacements.py (retired-model replacement)
   research/     research agent: SearXNG, content fetching, relevance, gap engine, Postgres store
   db.py         connection pool + schema
   config.py     all settings (from the environment)

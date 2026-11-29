@@ -60,11 +60,13 @@ OPENROUTER_APP_URL = os.getenv("OPENROUTER_APP_URL", "")     # optional attribut
 OPENROUTER_APP_NAME = os.getenv("OPENROUTER_APP_NAME", "ResearchMind")
 
 # ── Embeddings ──
-EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "nvidia/nemotron-3-embed-1b:free")
+EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "nvidia/nemotron-3.5-embed-1b:free")
 EMBEDDING_URL = (os.getenv("EMBEDDING_URL") or LLM_URL or OPENROUTER_BASE_URL).rstrip("/")
 EMBEDDING_API_KEY = os.getenv("EMBEDDING_API_KEY") or LLM_API_KEY
 EMBEDDING_BATCH_SIZE = _int("EMBEDDING_BATCH_SIZE", 32)
 EMBEDDING_TIMEOUT = _float("EMBEDDING_TIMEOUT", 120)
+# Switch to the best available model when a configured one is retired upstream (embeddings: re-indexes the Library).
+AUTO_REPLACE_RETIRED_MODELS = _bool("AUTO_REPLACE_RETIRED_MODELS", True)
 
 # ── Database ──
 DATABASE_URL = os.getenv("DATABASE_URL", "")

@@ -16,6 +16,7 @@ from src.api.library import router as library_router
 from src.api.validator import router as validator_router
 from src.config import AUTOPILOT_ENABLED, CORS_ORIGINS, public_settings, validate_config
 from src.db import check_database, init_schema
+from src.ingest import reindex  # registers the re-index that follows an automatic embedding model switch
 from src.ingest.vectorstore import check_vectorstore
 from src.llm.llm import check_llm
 from src.research.api import router as research_router
@@ -48,6 +49,7 @@ def _prepare_database() -> None:
     ap = store.get_autopilot()
     if ap.get("state") in ("processing", "searching", "screening", "verifying") or ap.get("current_paper_id"):
         store.update_autopilot(state="idle", state_message="Resuming after a restart", current_paper_id=None)
+    reindex.resume_if_pending()  # a re-index after an embedding model switch was cut off by the restart
 
 
 async def _start_when_database_ready() -> None:

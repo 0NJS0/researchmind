@@ -11,9 +11,10 @@ from pathlib import Path
 
 from langchain_core.documents import Document
 
-from src.config import EMBEDDING_MODEL, PAPERS_DIR
+from src.config import PAPERS_DIR
 from src.db import DatabaseError, connection, init_schema, pgvector_version
-from src.ingest.embeddings import get_embeddings
+from src.ingest.embeddings import active_embedding_model, get_embeddings
+from src.llm.llm import LLMHTTPError
 
 logger = logging.getLogger(__name__)
 
@@ -57,18 +58,19 @@ def _ensure_dim(conn, dim: int) -> None:
     # The meta row may not exist yet (FOR UPDATE then locks nothing): serialise first-time index creation.
     conn.execute("SELECT pg_advisory_xact_lock(hashtext('researchmind_embedding_meta'))")
     meta = conn.execute("SELECT model, dim FROM embedding_meta WHERE id = 1 FOR UPDATE").fetchone()
-    if meta and meta["model"] == EMBEDDING_MODEL and meta["dim"] == dim:
+    model = active_embedding_model()
+    if meta and meta["model"] == model and meta["dim"] == dim:
         return
     has_chunks = conn.execute("SELECT EXISTS (SELECT 1 FROM chunks)").fetchone()["exists"]
     if meta and has_chunks:
         raise EmbeddingMismatch(
             f"The index was built with embedding model '{meta['model']}' ({meta['dim']} dims) but "
-            f"EMBEDDING_MODEL is '{EMBEDDING_MODEL}' ({dim} dims). Re-index everything "
+            f"EMBEDDING_MODEL is '{model}' ({dim} dims). Re-index everything "
             "(Library → Re-index all, or `python -m src.ingest --reset`).")
     _drop_indexes(conn)
     conn.execute("INSERT INTO embedding_meta (id, model, dim) VALUES (1, %s, %s) "
                  "ON CONFLICT (id) DO UPDATE SET model = EXCLUDED.model, dim = EXCLUDED.dim, created_at = now()",
-                 (EMBEDDING_MODEL, dim))
+                 (model, dim))
     _create_index(conn, dim)
 
 
@@ -93,14 +95,47 @@ def reset_index() -> None:
 
 def _check_model_before_embedding() -> None:
     """Fail before spending embedding requests when the index was built with another model."""
+    model = active_embedding_model()
     with connection() as conn:
         meta = conn.execute("SELECT model, dim FROM embedding_meta WHERE id = 1").fetchone()
-        if not meta or meta["model"] == EMBEDDING_MODEL:
+        if not meta or meta["model"] == model:
             return
         if conn.execute("SELECT EXISTS (SELECT 1 FROM chunks)").fetchone()["exists"]:
             raise EmbeddingMismatch(
                 f"The index was built with embedding model '{meta['model']}' but EMBEDDING_MODEL is "
-                f"'{EMBEDDING_MODEL}'. Re-index everything (Library → Re-index all, or `python -m src.ingest --reset`).")
+                f"'{model}'. Re-index everything (Library → Re-index all, or `python -m src.ingest --reset`).")
+
+
+def _screened(err: BaseException) -> bool:
+    """The embedding provider's content screening rejected the input (not a fault of the request itself)."""
+    m = str(getattr(err, "message", "") or err).lower()
+    return isinstance(err, LLMHTTPError) and err.status in (400, 403, 422) and \
+        any(t in m for t in ("screening", "content safety", "moderation", "flagged"))
+
+
+def _embed_skipping_rejected(texts: list[str], progress=None) -> list[list[float] | None]:
+    """Embed in batches; a batch the provider's content screening rejects is split until the rejected texts are
+    found, and only those are left out (None), so one flagged paragraph doesn't keep a whole paper out of the Library."""
+    emb = get_embeddings()
+    size = max(1, getattr(emb, "batch_size", 32))
+
+    def embed(batch: list[str]) -> list[list[float] | None]:
+        try:
+            return emb.embed_documents(batch)
+        except LLMHTTPError as e:
+            if not _screened(e):
+                raise
+            if len(batch) == 1:
+                return [None]
+            mid = len(batch) // 2  # bisect: a single flagged chunk costs ~2·log2(batch) requests, not one per chunk
+            return embed(batch[:mid]) + embed(batch[mid:])
+
+    out: list[list[float] | None] = []
+    for i in range(0, len(texts), size):
+        out.extend(embed(texts[i:i + size]))
+        if progress:
+            progress(min(len(texts), i + size), len(texts))
+    return out
 
 
 def add_documents(docs: list[Document], progress=None) -> int:
@@ -111,7 +146,15 @@ def add_documents(docs: list[Document], progress=None) -> int:
         return 0
     init_schema()
     _check_model_before_embedding()
-    vectors = get_embeddings().embed_documents([d.page_content for d in docs], progress=progress)
+    vectors = _embed_skipping_rejected([d.page_content for d in docs], progress=progress)
+    rejected = sum(v is None for v in vectors)
+    if rejected:
+        logger.warning("Embedding content screening rejected %d of %d chunks of %s; indexed without them",
+                       rejected, len(docs), ", ".join(sorted({str(d.metadata.get("paper_id")) for d in docs}))[:200])
+        kept = [(d, v) for d, v in zip(docs, vectors) if v is not None]
+        if not kept:
+            return 0
+        docs, vectors = [d for d, _ in kept], [v for _, v in kept]
     dim = len(vectors[0])
     if any(len(v) != dim for v in vectors):
         raise EmbeddingMismatch("The embedding model returned vectors of different sizes; nothing was stored.")
@@ -162,10 +205,15 @@ def similarity_search(query: str, k: int = 10, topic: str | None = None) -> list
     meta = get_embedding_meta()
     if not meta:
         return []  # nothing indexed yet
-    if meta["model"] != EMBEDDING_MODEL:
+    model = active_embedding_model()
+    if meta["model"] != model:
         raise EmbeddingMismatch(f"The index was built with '{meta['model']}' but EMBEDDING_MODEL is "
-                                f"'{EMBEDDING_MODEL}'. Re-index to search.")
+                                f"'{model}'. Re-index to search.")
     qvec = get_embeddings().embed_query(query)
+    if active_embedding_model() != model:
+        meta = get_embedding_meta()  # the model was just replaced: the index is being rebuilt
+        if not meta:
+            return []
     dim = meta["dim"]
     if len(qvec) != dim:
         raise EmbeddingMismatch(f"Query embedding has {len(qvec)} dims but the index has {dim}. Re-index.")
@@ -262,6 +310,11 @@ def check_vectorstore() -> tuple[bool, str]:
         return False, str(e)
     except Exception as e:
         return False, f"vector store error ({e.__class__.__name__})"
-    if meta and meta["model"] != EMBEDDING_MODEL and count:
-        return False, f"index built with '{meta['model']}' — re-index for '{EMBEDDING_MODEL}'"
+    model = active_embedding_model()
+    from src.ingest.reindex import reindex_status
+    status = reindex_status()
+    if status:
+        return True, f"{count} chunks · {status}"
+    if meta and meta["model"] != model and count:
+        return False, f"index built with '{meta['model']}' — re-index for '{model}'"
     return True, f"{count} chunks" + (f" · {meta['dim']}-dim" if meta else "")

@@ -43,6 +43,16 @@ CREATE TABLE IF NOT EXISTS chunks (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_chunks_topic_paper ON chunks (topic, paper_id, page, chunk_index);
+-- A configured model that was retired upstream and the replacement picked automatically.
+-- Only used while the .env still names the retired model (``configured``).
+CREATE TABLE IF NOT EXISTS model_overrides (
+    purpose TEXT PRIMARY KEY,
+    configured TEXT NOT NULL,
+    model TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    reindex_pending BOOLEAN NOT NULL DEFAULT false,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 
 -- ── LLM output cache (validated structured outputs only) ──
 CREATE TABLE IF NOT EXISTS llm_cache (
